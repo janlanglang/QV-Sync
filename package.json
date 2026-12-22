@@ -19,6 +19,10 @@
     "onStartupFinished",
     "onCommand:erp-dashboard-sync.initializeWorkspace",
     "onCommand:erp-dashboard-sync.refreshFromErp",
+    "onCommand:erp-dashboard-sync.pushToErp",
+    "onCommand:erp-dashboard-sync.transferQuickview",
+    "onCommand:erp-dashboard-sync.showQuickviewVersions",
+    "onCommand:erp-dashboard-sync.setQuickviewVersioning",
     "onCommand:erp-dashboard-sync.resetVersionPromptState"
   ],
   "main": "./out/extension.js",
@@ -36,6 +40,22 @@
       {
         "command": "erp-dashboard-sync.refreshFromErp",
         "title": "ERP Dashboard Sync: Reload From ERP"
+      },
+      {
+        "command": "erp-dashboard-sync.pushToErp",
+        "title": "ERP Dashboard Sync: Push All To ERP"
+      },
+      {
+        "command": "erp-dashboard-sync.transferQuickview",
+        "title": "ERP Dashboard Sync: Transfer Quickview To System"
+      },
+      {
+        "command": "erp-dashboard-sync.showQuickviewVersions",
+        "title": "ERP Dashboard Sync: Show Quickview Version Overview"
+      },
+      {
+        "command": "erp-dashboard-sync.setQuickviewVersioning",
+        "title": "ERP Dashboard Sync: Set Quickview Versioning"
       },
       {
         "command": "erp-dashboard-sync.setCredentials",
@@ -70,6 +90,39 @@
           "type": "string",
           "default": "https://applusdeploy.systec-lab.local/APplusdeploy/flexmobility/utils.asmx/xmlUpdateOffline",
           "description": "ERP SOAP endpoint for xmlUpdateOffline (SOAP 1.2). Both .../utils.asmx and .../utils.asmx/xmlUpdateOffline are supported."
+        },
+        "erpDashboardSync.navBarSoapUrl": {
+          "scope": "resource",
+          "type": "string",
+          "default": "",
+          "description": "Optional NavBar.asmx endpoint for the dbFetch2 Quickview transfer-destination lookup. Defaults to the current APplus application's /WebObjects/NavBar.asmx."
+        },
+        "erpDashboardSync.dashboardTransferUrl": {
+          "scope": "resource",
+          "type": "string",
+          "default": "",
+          "description": "Optional DashboardTransfer.aspx endpoint. Defaults to the current APplus application's /Quickviews/DashboardTransfer.aspx."
+        },
+        "erpDashboardSync.transferDestinationSource": {
+          "scope": "resource",
+          "type": "string",
+          "enum": ["soap", "settings"],
+          "default": "soap",
+          "description": "Load authorized Quickview transfer targets using NavBar.asmx dbFetch2, or use the manually configured transferDestinations list."
+        },
+        "erpDashboardSync.transferDestinations": {
+          "scope": "resource",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": ["label", "targetUrl"],
+            "properties": {
+              "label": { "type": "string" },
+              "targetUrl": { "type": "string" }
+            }
+          },
+          "description": "Manually configured Quickview transfer targets used when transferDestinationSource is 'settings'."
         },
         "erpDashboardSync.verboseLogging": {
           "scope": "resource",

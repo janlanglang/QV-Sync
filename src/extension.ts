@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { createHash } from 'crypto';
 import { XMLParser } from 'fast-xml-parser';
 import * as httpntlm from 'httpntlm';
@@ -8,11 +10,19 @@ type AuthMode = 'none' | 'ntlm';
 type RecordType = 'QUERY' | 'DASHBOARD';
 type DashboardContextType = 'quickview' | 'flow';
 type FlowVersionBump = 'majorversion' | 'minorversion' | 'patchversion';
+type QuickviewVersioning = 'yyyymmdd' | 'majorminorpatch' | 'yyyymmddpatch';
+type TransferDestinationSource = 'soap' | 'settings';
+
+interface TransferDestination {
+	label: string;
+	targetUrl: string;
+}
 
 interface LocalConfig {
 	contextType: DashboardContextType;
 	dashboardId: string;
 	displayName?: string;
+	quickviewVersioning?: QuickviewVersioning;
 	quickviewVersionState?: QuickviewVersionState;
 	flowVersionState?: FlowVersionState;
 }
@@ -20,6 +30,8 @@ interface LocalConfig {
 interface QuickviewVersionState {
 	lastPromptDate?: string;
 	pendingVersion?: string;
+	pendingBump?: FlowVersionBump;
+	baseVersion?: string;
 }
 
 interface FlowVersionState {
@@ -40,6 +52,10 @@ interface RuntimeConfig {
 	dbFetchJsonUrl: string;
 	xmlUpdateOfflineSoapUrl: string;
 	xmlUpdateOfflineRequestUrls: string[];
+	navBarSoapUrl: string;
+	dashboardTransferUrl: string;
+	transferDestinationSource: TransferDestinationSource;
+	transferDestinations: TransferDestination[];
 	verboseLogging: boolean;
 	tlsAllowInsecure: boolean;
 	authMode: AuthMode;
@@ -51,6 +67,8 @@ interface RuntimeConfig {
 	configFileName: string;
 	indexFileName: string;
 	generatedRootDir: string;
+	remoteVersionSnapshot?: Promise<Map<string, string>>;
+	resolvedQuickviewVersions?: Map<string, string>;
 }
 
 interface StoredCredentials {
@@ -108,9 +126,11 @@ interface RequestOptions {
 }
 
 class PartialSyncError extends Error {}
+class RemoteVersionConflictError extends Error {}
 
 const OUTPUT_CHANNEL = vscode.window.createOutputChannel('ERP Dashboard Sync');
 const XML_PARSER = new XMLParser({ ignoreAttributes: false, trimValues: false });
+const execFileAsync = promisify(execFile);
 const DEPRECATED_SETTING_KEYS = ['xmlUpdateOfflineHttpUrl', 'updateTransport'] as const;
 const SECRET_STORAGE_PREFIX = 'erp-dashboard-sync';
 type CredentialScope = 'workspace' | 'global';
@@ -190,6 +210,35 @@ export function activate(context: vscode.ExtensionContext): void {
 	);
 
 	context.subscriptions.push(
+		vscode.commands.registerCommand('erp-dashboard-sync.pushToErp', async () => {
+			const contexts = await selectDashboardContexts('push');
+			if (contexts) {
+				await pushContextsToErp(contexts);
+			}
+		})
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('erp-dashboard-sync.transferQuickview', async () => {
+			const contexts = await selectDashboardContexts('transfer');
+			const selectedContext = contexts?.[0];
+			if (selectedContext) {
+				await transferQuickview(selectedContext);
+			}
+		})
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('erp-dashboard-sync.showQuickviewVersions', async () => {
+			const contexts = await selectDashboardContexts('versions');
+			const selectedContext = contexts?.[0];
+			if (selectedContext) {
+				await showQuickviewVersionOverview(selectedContext);
+			}
+		})
+	);
+
+	context.subscriptions.push(
 		vscode.commands.registerCommand('erp-dashboard-sync.setCredentials', async () => {
 			await setCredentialsInSecretStorage();
 		})
@@ -204,6 +253,12 @@ export function activate(context: vscode.ExtensionContext): void {
 	context.subscriptions.push(
 		vscode.commands.registerCommand('erp-dashboard-sync.resetVersionPromptState', async () => {
 			await resetVersionPromptState();
+		})
+	);
+
+	context.subscriptions.push(
+		vscode.commands.registerCommand('erp-dashboard-sync.setQuickviewVersioning', async () => {
+			await setQuickviewVersioning();
 		})
 	);
 
@@ -527,7 +582,7 @@ async function syncFile(uri: vscode.Uri, source: 'save' | 'filesystem'): Promise
 		}
 		logOutput(`Save-Sync fehlgeschlagen fuer ${relativePath}: ${formatError(error)}`);
 		vscode.window.showErrorMessage(
-			error instanceof PartialSyncError
+			error instanceof PartialSyncError || error instanceof RemoteVersionConflictError
 				? error.message
 				: `ERP Dashboard Sync: Update fehlgeschlagen fuer ${entry.recordName} (${entry.field}). Details im Output-Channel.`
 		);
@@ -536,10 +591,6 @@ async function syncFile(uri: vscode.Uri, source: 'save' | 'filesystem'): Promise
 
 function alignQuickviewVersionFromSiblingEntries(index: FileIndex, entry: FileIndexEntry): void {
 	const currentVersion = entry.version.trim();
-	if (isDateVersionFormat(currentVersion)) {
-		return;
-	}
-
 	const sibling = index.entries.find((candidate) => {
 		if (candidate === entry) {
 			return false;
@@ -555,7 +606,7 @@ function alignQuickviewVersionFromSiblingEntries(index: FileIndex, entry: FileIn
 			return false;
 		}
 
-		return isDateVersionFormat(candidate.version.trim());
+		return candidate.version.trim().length > 0;
 	});
 
 	if (!sibling) {
@@ -636,6 +687,10 @@ async function loadRuntimeConfig(
 			'https://applusdeploy.systec-lab.local/APplusdeploy/flexmobility/utils.asmx/xmlUpdateOffline'
 		),
 		xmlUpdateOfflineRequestUrls: [],
+		navBarSoapUrl: settings.get<string>('navBarSoapUrl', ''),
+		dashboardTransferUrl: settings.get<string>('dashboardTransferUrl', ''),
+		transferDestinationSource: settings.get<TransferDestinationSource>('transferDestinationSource', 'soap'),
+		transferDestinations: normalizeTransferDestinations(settings.get<TransferDestination[]>('transferDestinations', [])),
 		verboseLogging: settings.get<boolean>('verboseLogging', false),
 		tlsAllowInsecure: settings.get<boolean>('tlsAllowInsecure', false),
 		authMode: settings.get<AuthMode>('authMode', 'ntlm'),
@@ -699,10 +754,31 @@ async function promptForWorkspaceConfig(existingConfig: LocalConfig | undefined)
 		return undefined;
 	}
 
+	let quickviewVersioning: QuickviewVersioning | undefined;
+	if (contextType.value === 'quickview') {
+		const existingVersioning = existingConfig?.quickviewVersioning ?? 'yyyymmdd';
+		const versioningChoice = await vscode.window.showQuickPick(
+			[
+				{ label: 'YYYYMMDD', value: 'yyyymmdd' as const, description: 'Datum als Standard' },
+				{ label: 'Major.Minor.Patch', value: 'majorminorpatch' as const, description: 'Ohne Punkte, zum Beispiel 112233' },
+				{ label: 'YYYYMMDD + Patch', value: 'yyyymmddpatch' as const, description: 'Zum Beispiel 2026113101' }
+			],
+			{
+				title: 'ERP Dashboard Sync: Quickview-Versionierung',
+				placeHolder: 'Welche Versionsart soll fuer dieses Projekt verwendet werden?',
+			}
+		);
+		if (!versioningChoice) {
+			return undefined;
+		}
+		quickviewVersioning = versioningChoice.value ?? existingVersioning;
+	}
+
 	return {
 		contextType: contextType.value,
 		dashboardId: identifierValue.trim(),
 		displayName: existingTitle,
+		quickviewVersioning,
 		quickviewVersionState: existingConfig?.quickviewVersionState,
 		flowVersionState: existingConfig?.flowVersionState
 	};
@@ -747,10 +823,13 @@ function normalizeLocalConfig(localConfig: LocalConfig | undefined): LocalConfig
 		contextType: localConfig.contextType ?? 'quickview',
 		dashboardId: localConfig.dashboardId?.trim() ?? '',
 		displayName: localConfig.displayName?.trim() ? localConfig.displayName.trim() : undefined,
+		quickviewVersioning: normalizeQuickviewVersioning(localConfig.quickviewVersioning),
 		quickviewVersionState: localConfig.quickviewVersionState
 			? {
 				lastPromptDate: localConfig.quickviewVersionState.lastPromptDate?.trim() || undefined,
-				pendingVersion: localConfig.quickviewVersionState.pendingVersion?.trim() || undefined
+				pendingVersion: localConfig.quickviewVersionState.pendingVersion?.trim() || undefined,
+				pendingBump: localConfig.quickviewVersionState.pendingBump,
+				baseVersion: localConfig.quickviewVersionState.baseVersion?.trim() || undefined
 			}
 			: undefined,
 		flowVersionState: localConfig.flowVersionState
@@ -1019,6 +1098,49 @@ async function resetVersionPromptState(): Promise<void> {
 	await enqueueSyncOperation(() => resetContextVersionPromptState(context));
 }
 
+async function setQuickviewVersioning(): Promise<void> {
+	const context = (await selectDashboardContexts('reset'))?.[0];
+	if (!context) {
+		return;
+	}
+	await enqueueSyncOperation(async () => {
+		const settings = vscode.workspace.getConfiguration('erpDashboardSync', context.uri);
+		const configFileName = settings.get<string>('configFileName', '.erp-dashboard-sync.json');
+		const localConfigUri = vscode.Uri.joinPath(context.uri, configFileName);
+		const localConfig = normalizeLocalConfig(await readJsonFile<LocalConfig>(localConfigUri));
+		if (!localConfig) {
+			vscode.window.showWarningMessage('ERP Dashboard Sync: Keine lokale Konfiguration gefunden.');
+			return;
+		}
+		if (localConfig.contextType !== 'quickview') {
+			vscode.window.showWarningMessage('ERP Dashboard Sync: Die Versionsart kann nur fuer Quickview-Projekte eingestellt werden.');
+			return;
+		}
+
+		const choice = await vscode.window.showQuickPick(
+			[
+				{ label: 'YYYYMMDD', value: 'yyyymmdd' as const, description: 'Datum als Standard' },
+				{ label: 'Major.Minor.Patch', value: 'majorminorpatch' as const, description: 'Ohne Punkte, zum Beispiel 112233' },
+				{ label: 'YYYYMMDD + Patch', value: 'yyyymmddpatch' as const, description: 'Zum Beispiel 2026113101' }
+			],
+			{
+				title: 'ERP Dashboard Sync: Quickview-Versionierung',
+				placeHolder: 'Welche Versionsart soll fuer dieses Projekt verwendet werden?'
+			}
+		);
+		if (!choice) {
+			return;
+		}
+
+		localConfig.quickviewVersioning = choice.value;
+		delete localConfig.quickviewVersionState;
+		await writeJsonFile(localConfigUri, localConfig);
+		vscode.window.showInformationMessage(
+			`ERP Dashboard Sync: Quickview-Versionierung auf '${choice.label}' gesetzt.`
+		);
+	});
+}
+
 async function resetContextVersionPromptState(context: DashboardContext): Promise<void> {
 	const settings = vscode.workspace.getConfiguration('erpDashboardSync', context.uri);
 	const configFileName = settings.get<string>('configFileName', '.erp-dashboard-sync.json');
@@ -1029,7 +1151,11 @@ async function resetContextVersionPromptState(context: DashboardContext): Promis
 		return;
 	}
 
-	const hasQuickviewState = Boolean(localConfig.quickviewVersionState?.lastPromptDate || localConfig.quickviewVersionState?.pendingVersion);
+	const hasQuickviewState = Boolean(
+		localConfig.quickviewVersionState?.lastPromptDate ||
+		localConfig.quickviewVersionState?.pendingVersion ||
+		localConfig.quickviewVersionState?.pendingBump
+	);
 	const hasFlowState = Boolean(localConfig.flowVersionState?.lastPromptDate || localConfig.flowVersionState?.pendingBump);
 	if (!hasQuickviewState && !hasFlowState) {
 		vscode.window.showInformationMessage('ERP Dashboard Sync: Es sind keine gespeicherten Versions-Prompt-States vorhanden.');
@@ -1550,6 +1676,7 @@ async function pushDashboardQueryUpdate(
 	if (!dashboard || new Set(dashboards.map((candidate) => candidate.guid)).size !== 1) {
 		throw new Error('Dashboard-Version kann nicht eindeutig zugeordnet werden. Bitte zuerst "Reload From ERP" ausfuehren.');
 	}
+	await ensureRemoteVersionNotHigher(config, index, dashboard);
 	dashboard.contextType ??= 'quickview';
 	dashboard.versionField = 'ANP_VERSION';
 	alignQuickviewVersionFromSiblingEntries(index, dashboard);
@@ -1575,6 +1702,7 @@ async function pushDashboardQueryUpdate(
 }
 
 async function pushUpdate(config: RuntimeConfig, entry: FileIndexEntry, content: string): Promise<boolean> {
+	await ensureRemoteVersionNotHigher(config, undefined, entry);
 	const versionField = entry.contextType === 'quickview' ? entry.versionField ?? getVersionFieldForRecordType(entry.type) : entry.versionField;
 	let versionValue: string | undefined;
 	let flowVersionUpdate: { major: string; minor: string; patch: string } | undefined;
@@ -1715,51 +1843,121 @@ async function resolveQuickviewVersionValue(config: RuntimeConfig, entry: FileIn
 	logOutput(
 		`[Versioning][Quickview] Record='${entry.recordName}', current='${currentVersion || '<leer>'}', type=${entry.type}`
 	);
-	if (isDateVersionFormat(currentVersion)) {
-		const autoVersion = formatVersionStamp(new Date());
+	const mode = config.localConfig.quickviewVersioning ?? 'yyyymmdd';
+	const versionField = entry.versionField ?? getVersionFieldForRecordType(entry.type);
+	const resolvedKey = `${entry.guid.trim()}:${versionField ?? 'NONE'}`;
+	config.resolvedQuickviewVersions ??= new Map<string, string>();
+	const resolvedVersion = config.resolvedQuickviewVersions.get(resolvedKey);
+	if (resolvedVersion) {
 		logOutput(
-			`[Versioning][Quickview] Decision=auto-date, reason=current format YYYYMMDD, newVersion='${autoVersion}'`
+			`[Versioning][Quickview] Decision=reuse-resolved, guid=${entry.guid}, field=${versionField}, newVersion='${resolvedVersion}'`
+		);
+		return resolvedVersion;
+	}
+
+	if (mode === 'yyyymmdd') {
+		const autoVersion = formatVersionStamp(new Date());
+		config.resolvedQuickviewVersions.set(resolvedKey, autoVersion);
+		logOutput(
+			`[Versioning][Quickview] Decision=auto-date, mode=yyyymmdd, newVersion='${autoVersion}'`
+		);
+		return autoVersion;
+	}
+
+	if (mode === 'yyyymmddpatch') {
+		const today = formatVersionStamp(new Date());
+		const currentDate = currentVersion.slice(0, 8);
+		let patch = 1;
+		if (currentDate === today && /^\d{8}\d+$/.test(currentVersion)) {
+			const currentPatch = Number(currentVersion.slice(8));
+			if (Number.isSafeInteger(currentPatch)) {
+				patch = Math.min(currentPatch + 1, 99);
+			}
+		}
+		const autoVersion = `${today}${String(patch).padStart(2, '0')}`;
+		config.resolvedQuickviewVersions.set(resolvedKey, autoVersion);
+		logOutput(
+			`[Versioning][Quickview] Decision=auto-date-patch, mode=yyyymmddpatch, newVersion='${autoVersion}'`
 		);
 		return autoVersion;
 	}
 
 	const todayKey = getTodayKey();
 	const quickviewState = config.localConfig.quickviewVersionState;
-	if (quickviewState?.lastPromptDate === todayKey && quickviewState.pendingVersion?.trim()) {
-		const reusedVersion = quickviewState.pendingVersion.trim();
+	if (quickviewState?.lastPromptDate === todayKey && quickviewState.pendingVersion?.trim()
+		&& (quickviewState.baseVersion === currentVersion || quickviewState.pendingVersion === currentVersion)) {
+		const pendingVersion = quickviewState.pendingVersion.trim();
+		config.resolvedQuickviewVersions.set(resolvedKey, pendingVersion);
 		logOutput(
-			`[Versioning][Quickview] Decision=reuse-daily, date=${todayKey}, reusedVersion='${reusedVersion}'`
+			`[Versioning][Quickview] Decision=reuse-daily, date=${todayKey}, newVersion='${pendingVersion}'`
 		);
-		return reusedVersion;
+		return pendingVersion;
+	}
+	let bump = quickviewState?.lastPromptDate === todayKey
+		? quickviewState.pendingBump
+		: undefined;
+
+	if (!bump) {
+		const bumpChoice = await vscode.window.showQuickPick(
+			[
+				{ label: 'Major erhoehen', value: 'majorversion' as const },
+				{ label: 'Minor erhoehen', value: 'minorversion' as const },
+				{ label: 'Patch erhoehen', value: 'patchversion' as const }
+			],
+			{
+				title: 'ERP Dashboard Sync',
+				placeHolder: `Quickview '${entry.recordName}': Welcher Teil soll bei '${currentVersion || '<leer>'}' erhoeht werden?`
+			}
+		);
+		if (!bumpChoice) {
+			logOutput('[Versioning][Quickview] Decision=cancelled-by-user');
+			return undefined;
+		}
+		bump = bumpChoice.value;
 	}
 
-	logOutput(
-		`[Versioning][Quickview] Decision=prompt-manual, reason=non-date current version and no stored decision for ${todayKey}`
-	);
-
-	const manualVersion = await vscode.window.showInputBox({
-		title: 'ERP Dashboard Sync',
-		prompt: `Quickview '${entry.recordName}': Welcher neue Versionsstand soll gespeichert werden? Aktueller Stand: '${currentVersion || '<leer>'}'.`,
-		value: currentVersion || formatVersionStamp(new Date()),
-		ignoreFocusOut: true,
-		validateInput: (value) => (value.trim().length === 0 ? 'Versionsstand darf nicht leer sein.' : undefined)
-	});
-
-	if (manualVersion === undefined) {
-		logOutput('[Versioning][Quickview] Decision=cancelled-by-user');
-		return undefined;
-	}
-
+	const nextVersion = bumpMajorMinorPatch(currentVersion, bump);
+	config.resolvedQuickviewVersions.set(resolvedKey, nextVersion);
 	config.localConfig.quickviewVersionState = {
 		lastPromptDate: todayKey,
-		pendingVersion: manualVersion.trim()
+		pendingBump: bump,
+		baseVersion: currentVersion,
+		pendingVersion: nextVersion
 	};
 	await writeJsonFile(config.localConfigUri, config.localConfig);
 	logOutput(
-		`[Versioning][Quickview] Decision=manual-input, storedForDate=${todayKey}, newVersion='${manualVersion.trim()}'`
+		`[Versioning][Quickview] Decision=bump-${bump}, mode=majorminorpatch, storedForDate=${todayKey}, newVersion='${nextVersion}'`
 	);
+	return nextVersion;
+}
 
-	return manualVersion.trim();
+function normalizeQuickviewVersioning(value: QuickviewVersioning | undefined): QuickviewVersioning {
+	return value === 'majorminorpatch' || value === 'yyyymmddpatch' ? value : 'yyyymmdd';
+}
+
+function bumpMajorMinorPatch(currentVersion: string, bump: FlowVersionBump): string {
+	const match = /^(\d{2})(\d{2})(\d{2})$/.exec(currentVersion);
+	let major = 0;
+	let minor = 0;
+	let patch = 0;
+	if (match) {
+		major = Number(match[1]);
+		minor = Number(match[2]);
+		patch = Number(match[3]);
+	}
+
+	if (bump === 'majorversion') {
+		major = Math.min(major + 1, 99);
+		minor = 0;
+		patch = 0;
+	} else if (bump === 'minorversion') {
+		minor = Math.min(minor + 1, 99);
+		patch = 0;
+	} else {
+		patch = Math.min(patch + 1, 99);
+	}
+
+	return `${String(major).padStart(2, '0')}${String(minor).padStart(2, '0')}${String(patch).padStart(2, '0')}`;
 }
 
 async function resolveFlowVersionUpdate(
@@ -1903,16 +2101,19 @@ function parseFlowVersion(value: string): { major: string; minor: string; patch:
 	}
 
 	const segments = normalized.split('.');
-	if (segments.length !== 3) {
+	if (segments.length < 2 || segments.length > 3) {
 		return undefined;
 	}
 
 	const [major, minor, patch] = segments.map((segment) => segment.trim());
-	if (!major || !minor || !patch) {
+	if (!major || !minor) {
+		return undefined;
+	}
+	if (segments.length === 3 && !patch) {
 		return undefined;
 	}
 
-	return { major, minor, patch };
+	return { major, minor, patch: segments.length === 3 ? patch : '0' };
 }
 
 function isFlowDateVersion(parts: { major: string; minor: string; patch: string }): boolean {
@@ -1937,6 +2138,133 @@ function getTodayKey(): string {
 	const month = String(now.getMonth() + 1).padStart(2, '0');
 	const day = String(now.getDate()).padStart(2, '0');
 	return `${year}-${month}-${day}`;
+}
+
+async function ensureRemoteVersionNotHigher(
+	config: RuntimeConfig,
+	index: FileIndex | undefined,
+	entry: FileIndexEntry
+): Promise<void> {
+	if (!config.remoteVersionSnapshot) {
+		config.remoteVersionSnapshot = (async () => {
+			try {
+				const rows = await fetchWorkspaceRows(config, index);
+				return new Map(rows
+					.filter((row) => row.guid.trim().length > 0)
+					.map((row) => [row.guid.trim(), row.version.trim()]));
+			} catch (error) {
+				throw new RemoteVersionConflictError(
+					`ERP Dashboard Sync: Der ERP-Versionsstand konnte nicht geprueft werden. Bitte zuerst "Reload From ERP" ausfuehren. Details: ${formatError(error)}`
+				);
+			}
+		})();
+	}
+
+	const remoteVersions = await config.remoteVersionSnapshot;
+	const remoteVersion = remoteVersions.get(entry.guid.trim())?.trim();
+	const localVersion = entry.version.trim();
+	const mode = config.localConfig.quickviewVersioning ?? 'yyyymmdd';
+	if (entry.contextType === 'quickview') {
+		if (!isQuickviewVersionFormat(mode, localVersion)) {
+			throw new RemoteVersionConflictError(
+				`ERP Dashboard Sync: Der lokale Quickview-Versionsstand (${localVersion || '<leer>'}) hat kein gueltiges Format fuer die eingestellte Versionierung. Bitte zuerst "Reload From ERP" ausfuehren.`
+			);
+		}
+	}
+	if (!remoteVersion) {
+		throw new RemoteVersionConflictError(
+			`ERP Dashboard Sync: Der ERP-Versionsstand fuer '${entry.recordName}' konnte nicht ermittelt werden. Bitte zuerst "Reload From ERP" ausfuehren.`
+		);
+	}
+	if (!localVersion) {
+		throw new RemoteVersionConflictError(
+			`ERP Dashboard Sync: Der lokale Versionsstand fehlt, obwohl AP+ den Stand ${remoteVersion} hat. Bitte zuerst "Reload From ERP" ausfuehren.`
+		);
+	}
+
+	let remoteIsHigher = false;
+	if (entry.contextType === 'flow') {
+		const remoteParts = parseFlowVersion(remoteVersion);
+		const localParts = parseFlowVersion(localVersion);
+		if (remoteParts && localParts) {
+			remoteIsHigher = compareThreePartVersion(remoteParts, localParts) > 0;
+		} else {
+			throw new RemoteVersionConflictError(
+				`ERP Dashboard Sync: Der lokale Flow-Versionsstand (${localVersion}) ist ungueltig oder fehlt, waehrend AP+ den Stand ${remoteVersion} hat. Bitte zuerst "Reload From ERP" ausfuehren.`
+			);
+		}
+	} else {
+		if (mode === 'majorminorpatch') {
+			const remoteParts = parseDotlessVersion(remoteVersion);
+			const localParts = parseDotlessVersion(localVersion);
+			if (remoteParts && localParts) {
+				remoteIsHigher =
+					remoteParts[0] > localParts[0] ||
+					(remoteParts[0] === localParts[0] && remoteParts[1] > localParts[1]) ||
+					(remoteParts[0] === localParts[0] && remoteParts[1] === localParts[1] && remoteParts[2] > localParts[2]);
+			} else {
+				throw new RemoteVersionConflictError(
+					`ERP Dashboard Sync: Der lokale Quickview-Versionsstand (${localVersion}) ist ungueltig oder fehlt, waehrend AP+ den Stand ${remoteVersion} hat. Bitte zuerst "Reload From ERP" ausfuehren.`
+				);
+			}
+		} else if (mode === 'yyyymmddpatch') {
+			const remoteValid = /^\d{10}$/.test(remoteVersion) && isDateVersionFormat(remoteVersion.slice(0, 8));
+			const localValid = /^\d{10}$/.test(localVersion) && isDateVersionFormat(localVersion.slice(0, 8));
+			if (!remoteValid || !localValid) {
+				throw new RemoteVersionConflictError(
+					`ERP Dashboard Sync: Der lokale oder ERP-Quickview-Versionsstand ist fuer YYYYMMDD+Patch ungueltig (lokal=${localVersion || '<leer>'}, AP+=${remoteVersion}). Bitte zuerst "Reload From ERP" ausfuehren.`
+				);
+			}
+			remoteIsHigher = BigInt(remoteVersion) > BigInt(localVersion);
+		} else {
+			const remoteValid = /^\d{8}$/.test(remoteVersion) && isDateVersionFormat(remoteVersion);
+			const localValid = /^\d{8}$/.test(localVersion) && isDateVersionFormat(localVersion);
+			if (!remoteValid || !localValid) {
+				throw new RemoteVersionConflictError(
+					`ERP Dashboard Sync: Der lokale oder ERP-Quickview-Versionsstand ist fuer YYYYMMDD ungueltig (lokal=${localVersion || '<leer>'}, AP+=${remoteVersion}). Bitte zuerst "Reload From ERP" ausfuehren.`
+				);
+			}
+			remoteIsHigher = BigInt(remoteVersion) > BigInt(localVersion);
+		}
+	}
+
+	if (remoteIsHigher) {
+		throw new RemoteVersionConflictError(
+			`ERP Dashboard Sync: Der ERP-Stand (${remoteVersion}) ist hoeher als der lokale Stand (${localVersion || '<leer>'}). Bitte zuerst "Reload From ERP" ausfuehren.`
+		);
+	}
+}
+
+function compareThreePartVersion(
+	left: { major: string; minor: string; patch: string },
+	right: { major: string; minor: string; patch: string }
+): number {
+	for (const field of ['major', 'minor', 'patch'] as const) {
+		const leftValue = Number(left[field]);
+		const rightValue = Number(right[field]);
+		if (leftValue !== rightValue) {
+			return leftValue > rightValue ? 1 : -1;
+		}
+	}
+	return 0;
+}
+
+function parseDotlessVersion(value: string): [number, number, number] | undefined {
+	const match = /^(\d{2})(\d{2})(\d{2})$/.exec(value.trim());
+	return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
+}
+
+function isQuickviewVersionFormat(mode: QuickviewVersioning, value: string): boolean {
+	const normalized = value.trim();
+	if (mode === 'majorminorpatch') {
+		return parseDotlessVersion(normalized) !== undefined;
+	}
+	if (mode === 'yyyymmddpatch') {
+		return /^\d{10}$/.test(normalized)
+			&& isDateVersionFormat(normalized.slice(0, 8))
+			&& /^\d{2}$/.test(normalized.slice(8));
+	}
+	return isDateVersionFormat(normalized);
 }
 
 function isDateVersionFormat(value: string): boolean {
@@ -2548,7 +2876,7 @@ async function discoverDashboardContexts(): Promise<DashboardContext[]> {
 	return [...contexts.values()].sort((left, right) => left.uri.fsPath.localeCompare(right.uri.fsPath));
 }
 
-type ContextCommand = 'initialize' | 'reload' | 'credentials' | 'reset';
+type ContextCommand = 'initialize' | 'reload' | 'push' | 'transfer' | 'versions' | 'credentials' | 'reset';
 interface ContextPickItem extends vscode.QuickPickItem {
 	contexts?: DashboardContext[];
 	chooseFolder?: boolean;
@@ -2589,6 +2917,9 @@ async function selectDashboardContexts(command: ContextCommand): Promise<Dashboa
 	}));
 	if (command === 'reload' && contexts.length > 1) {
 		items.unshift({ label: 'Alle Dashboards neu laden', contexts });
+	}
+	if (command === 'push' && contexts.length > 1) {
+		items.unshift({ label: 'Alle Dashboards zurueckschreiben', contexts });
 	}
 	if (command === 'initialize') {
 		items.push({ label: 'Anderen Dashboard-Ordner waehlen...', chooseFolder: true });
@@ -2631,6 +2962,531 @@ async function reloadContexts(contexts: DashboardContext[]): Promise<void> {
 		throw new AggregateError(failures.map((failure) => failure.reason), 'ERP Dashboard Sync: Mehrere Reloads fehlgeschlagen.');
 	}
 }
+
+async function pushContextsToErp(contexts: DashboardContext[]): Promise<void> {
+	const confirmation = await vscode.window.showWarningMessage(
+		`Alle lokalen Index-Dateien fuer ${contexts.length === 1 ? 'dieses Dashboard' : `${contexts.length} Dashboards`} nach AP+ zurueckschreiben?`,
+		{ modal: true },
+		'Alle Dateien zurueckschreiben',
+		'Abbrechen'
+	);
+	if (confirmation !== 'Alle Dateien zurueckschreiben') {
+		return;
+	}
+
+	await vscode.window.withProgress(
+		{ location: vscode.ProgressLocation.Notification, title: 'ERP Dashboard Sync: Alle lokalen Dateien zurueckschreiben' },
+		async (progress) => {
+			const results = await Promise.allSettled(contexts.map(async (context, contextIndex) => {
+				progress.report({ message: `${contextIndex + 1}/${contexts.length}` });
+				await enqueueSyncOperation(() => pushContextToErp(context));
+			}));
+			const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+			const firstFailure = failures[0];
+			if (failures.length === 1 && firstFailure) {
+				throw firstFailure.reason;
+			}
+			if (failures.length > 1) {
+				throw new AggregateError(failures.map((failure) => failure.reason), 'ERP Dashboard Sync: Mehrere Batch-Uploads fehlgeschlagen.');
+			}
+		}
+	);
+
+	vscode.window.showInformationMessage(
+		`ERP Dashboard Sync: Batch-Upload fuer ${contexts.length === 1 ? '1 Dashboard' : `${contexts.length} Dashboards`} abgeschlossen.`
+	);
+}
+
+async function pushContextToErp(context: DashboardContext): Promise<void> {
+	const config = await loadRuntimeConfig(context, false);
+	if (!config) {
+		throw new Error(`Keine gueltige lokale Konfiguration fuer '${context.uri.fsPath}'.`);
+	}
+	const index = await readIndex(config);
+	if (!index) {
+		throw new Error(`Indexdatei nicht gefunden oder ungueltig (${config.indexFileName}).`);
+	}
+
+	let pushed = 0;
+	let skipped = 0;
+	const failures: unknown[] = [];
+	for (const entry of index.entries) {
+		const relativePath = entry.relativePath;
+		const uri = vscode.Uri.joinPath(config.contextRoot, ...relativePath.split('/'));
+		let content: string;
+		try {
+			content = new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+		} catch (error) {
+			if (error instanceof vscode.FileSystemError && error.code === 'FileNotFound') {
+				skipped += 1;
+				logOutput(`[BatchPush] Skip: Datei fehlt (${relativePath}).`);
+				continue;
+			}
+			failures.push(error);
+			logOutput(`[BatchPush] Fehlgeschlagen: ${relativePath}: ${formatError(error)}`);
+			continue;
+		}
+
+		entry.contextType ??= config.localConfig.contextType;
+		if (entry.contextType === 'quickview') {
+			entry.versionField ??= getVersionFieldForRecordType(entry.type);
+			alignQuickviewVersionFromSiblingEntries(index, entry);
+		}
+
+		try {
+			logOutput(`[BatchPush] Trigger: ${relativePath} -> ${entry.table}.${entry.field}`);
+			const success = entry.table === 'QVDASHBOARDQUERY'
+				? await pushDashboardQueryUpdate(config, index, entry, content)
+				: await pushUpdate(config, entry, content);
+			if (!success) {
+				failures.push(new Error(`Update abgebrochen fuer ${entry.recordName} (${entry.field}).`));
+				continue;
+			}
+			entry.contentHash = hashContent(content);
+			propagateVersionToSiblingEntries(index, entry);
+			synchronizedContentHashes.set(uri.toString(), entry.contentHash);
+			pendingDashboardVersionUpdates.delete(uri.toString());
+			pushed += 1;
+		} catch (error) {
+			failures.push(error);
+			logOutput(`[BatchPush] Fehlgeschlagen: ${relativePath}: ${formatError(error)}`);
+		}
+	}
+
+	try {
+		await writeIndex(config, index);
+	} catch (error) {
+		failures.push(error);
+		logOutput(`[BatchPush] Index konnte nicht aktualisiert werden: ${formatError(error)}`);
+	}
+
+	logOutput(`[BatchPush] Zusammenfassung '${getWorkspaceLabel(config.localConfig)}': ${pushed} gespeichert, ${skipped} fehlende Dateien uebergangen, ${failures.length} Fehler.`);
+	if (failures.length === 1) {
+		throw failures[0] instanceof Error
+			? failures[0]
+			: new Error(`Batch-Upload fehlgeschlagen fuer '${getWorkspaceLabel(config.localConfig)}'.`);
+	}
+	if (failures.length > 1) {
+		throw new AggregateError(
+			failures,
+			`ERP Dashboard Sync: Batch-Upload fuer '${getWorkspaceLabel(config.localConfig)}' hatte ${failures.length} Fehler.`
+		);
+	}
+}
+
+	async function transferQuickview(context: DashboardContext): Promise<void> {
+		try {
+			const config = await loadRuntimeConfig(context, false);
+			if (!config) {
+				throw new Error('Keine gueltige lokaler Quickview-Konfiguration gefunden.');
+			}
+			if (config.localConfig.contextType !== 'quickview') {
+				throw new Error('Der Transfer-Befehl unterstuetzt nur Quickview-Dashboards.');
+			}
+
+			const destinations = await loadTransferDestinations(config);
+			const destination = await vscode.window.showQuickPick(
+				destinations.map((item) => ({
+					label: item.label,
+					description: item.targetUrl,
+					destination: item
+				})),
+				{
+					title: `Quickview '${getWorkspaceLabel(config.localConfig)}' transferieren`,
+					placeHolder: 'Zielsystem waehlen'
+				}
+			);
+			if (!destination) {
+				return;
+			}
+
+			const confirmation = await vscode.window.showWarningMessage(
+				`Quickview '${getWorkspaceLabel(config.localConfig)}' aus diesem APplus-System nach '${destination.label}' transferieren?`,
+				{ modal: true },
+				'Transfer starten',
+				'Abbrechen'
+			);
+			if (confirmation !== 'Transfer starten') {
+				return;
+			}
+
+			await vscode.window.withProgress(
+				{
+					location: vscode.ProgressLocation.Notification,
+					title: `ERP Dashboard Sync: Transfer nach ${destination.label}`
+				},
+				async () => {
+					const transferUrl = new URL(config.dashboardTransferUrl || deriveApplicationEndpoint(config.dbFetchJsonUrl, 'Quickviews/DashboardTransfer.aspx'));
+					transferUrl.searchParams.set('_type', 'transfer');
+					transferUrl.searchParams.set('_table', 'QVDASHBOARD');
+					transferUrl.searchParams.set('_o', '1');
+					transferUrl.searchParams.set('QVDASHBOARD', config.localConfig.dashboardId);
+					transferUrl.searchParams.set(
+						'_targeturl',
+						destination.destination.targetUrl.replace(/^https?:\/\//i, '')
+					);
+					const response = await requestText({
+						method: 'GET',
+						url: transferUrl.toString(),
+						config
+					});
+					if (/<(?:error|exception)\b/i.test(response)) {
+						throw new Error('Der DashboardTransfer-Endpunkt hat einen Fehler zurueckgegeben. Details im ERP pruefen.');
+					}
+				}
+			);
+			vscode.window.showInformationMessage(
+				`ERP Dashboard Sync: Quickview '${getWorkspaceLabel(config.localConfig)}' wurde nach '${destination.label}' transferiert.`
+			);
+		} catch (error) {
+			logOutput(`[Transfer] Fehlgeschlagen: ${formatError(error)}`);
+			vscode.window.showErrorMessage(`ERP Dashboard Sync: Transfer fehlgeschlagen. ${formatError(error)}`);
+		}
+	}
+
+	async function loadTransferDestinations(config: RuntimeConfig): Promise<TransferDestination[]> {
+		if (config.transferDestinationSource === 'settings') {
+			if (!config.transferDestinations.length) {
+				throw new Error('Keine Transfer-Zielsysteme konfiguriert. transferDestinations in den Einstellungen pflegen.');
+			}
+			return config.transferDestinations;
+		}
+
+		const endpoint = config.navBarSoapUrl || deriveApplicationEndpoint(config.dbFetchJsonUrl, 'WebObjects/NavBar.asmx');
+		const body = buildDbFetch2Envelope();
+		const response = await requestText({
+			method: 'POST',
+			url: endpoint,
+			headers: {
+				'Content-Type': 'text/xml; charset=utf-8',
+				SOAPAction: '"http://tempuri.org/dbFetch2"'
+			},
+			body,
+			config
+		});
+		const destinations = parseTransferDestinations(response);
+		if (!destinations.length) {
+			throw new Error('dbFetch2 lieferte keine auswertbaren Transfer-Zielsysteme. NavBar.asmx und APplus-Berechtigungen pruefen.');
+		}
+		return destinations;
+	}
+
+	function buildDbFetch2Envelope(): string {
+		const values: Record<string, string> = {
+			aTable: 'TABELLEN',
+			cols: "DES = ##Sysconf('QUICKVIEWS','QV_TRANSFERDESTINATIONS')",
+			from: 'TABELLEN',
+			where: "TABELLE = 'QVQUERY'"
+		};
+		const params = Object.entries(values)
+			.map(([name, value]) => `<${name}>${escapeXml(value)}</${name}>`)
+			.join('');
+		return `<?xml version="1.0" encoding="utf-8"?>
+	<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+	  <soap:Body>
+	    <dbFetch2 xmlns="http://tempuri.org/">${params}</dbFetch2>
+	  </soap:Body>
+	</soap:Envelope>`;
+	}
+
+	function parseTransferDestinations(response: string): TransferDestination[] {
+		const destinations: TransferDestination[] = [];
+		const seen = new Set<string>();
+		const parseTree = (text: string): unknown => {
+			try {
+				return XML_PARSER.parse(text);
+			} catch {
+				return undefined;
+			}
+		};
+
+		const visit = (value: unknown, inheritedLabel = '', keyHint = ''): void => {
+			if (typeof value === 'string') {
+				const trimmed = value.trim();
+				if (trimmed.startsWith('<') && trimmed.endsWith('>')) {
+					const nested = parseTree(trimmed);
+					if (nested) {
+						visit(nested, inheritedLabel);
+					}
+				}
+				if (/(?:url|server|target|destination|host|des)/i.test(keyHint)) {
+					for (const candidate of extractTargetUrls(trimmed)) {
+						const targetUrl = normalizeTransferTargetUrl(candidate);
+						if (targetUrl && !seen.has(targetUrl)) {
+							seen.add(targetUrl);
+							destinations.push({
+								label: inheritedLabel && !extractTargetUrls(inheritedLabel).length
+									? inheritedLabel
+									: new URL(targetUrl).host,
+								targetUrl
+							});
+						}
+					}
+				}
+				return;
+			}
+			if (Array.isArray(value)) {
+				for (const item of value) { visit(item, inheritedLabel, keyHint); }
+				return;
+			}
+			if (!value || typeof value !== 'object') {
+				return;
+			}
+
+			const record = value as Record<string, unknown>;
+			const entries = Object.entries(record);
+			const label = entries.find(([key]) => /^(?:@_)?(?:name|label|des|description|system|ziel)$/i.test(key))?.[1];
+			const labelValue = typeof label === 'string' ? label.trim() : inheritedLabel;
+			for (const [key, nested] of entries) {
+				if (typeof nested === 'string' && /(?:url|server|target|destination|host|des)/i.test(key)) {
+					for (const candidate of extractTargetUrls(nested)) {
+						const targetUrl = normalizeTransferTargetUrl(candidate);
+						if (!targetUrl || seen.has(targetUrl)) {
+							continue;
+						}
+						seen.add(targetUrl);
+						destinations.push({
+							label: labelValue && !extractTargetUrls(labelValue).length ? labelValue : new URL(targetUrl).host,
+							targetUrl
+						});
+					}
+				}
+				visit(nested, labelValue, key);
+			}
+		};
+
+		visit(parseTree(response));
+		return destinations;
+	}
+
+	function extractTargetUrls(value: string): string[] {
+		const matches = value.match(/(?:https?:\/\/)?[a-z0-9._-]+(?::\d+)?(?:\/[a-z0-9._~!$&'()*+,;=:@%-]*)*/gi) ?? [];
+		return matches.filter((candidate) => /[./:]/.test(candidate) && !/^(?:xml|soap|dbFetch2|TABELLEN)$/i.test(candidate));
+	}
+
+	function normalizeTransferDestinations(value: TransferDestination[] | undefined): TransferDestination[] {
+		if (!Array.isArray(value)) {
+			return [];
+		}
+		const destinations: TransferDestination[] = [];
+		for (const item of value) {
+			if (!item || typeof item.label !== 'string' || typeof item.targetUrl !== 'string') {
+				continue;
+			}
+			const targetUrl = normalizeTransferTargetUrl(item.targetUrl);
+			if (targetUrl) {
+				destinations.push({ label: item.label.trim() || new URL(targetUrl).host, targetUrl });
+			}
+		}
+		return destinations;
+	}
+
+	function normalizeTransferTargetUrl(value: string): string | undefined {
+		try {
+			const input = value.trim();
+			if (!input) {
+				return undefined;
+			}
+			const normalized = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(input) ? input : `https://${input}`);
+			if (!['http:', 'https:'].includes(normalized.protocol) || normalized.username || normalized.password) {
+				return undefined;
+			}
+			normalized.search = '';
+			normalized.hash = '';
+			if (!normalized.pathname.endsWith('/')) {
+				normalized.pathname += '/';
+			}
+			return normalized.toString();
+		} catch {
+			return undefined;
+		}
+	}
+
+	function deriveApplicationEndpoint(configuredEndpoint: string, appRelativePath: string): string {
+		const endpoint = new URL(configuredEndpoint);
+		const flexmobilityIndex = endpoint.pathname.toLowerCase().indexOf('/flexmobility/');
+		if (flexmobilityIndex < 0) {
+			throw new Error(`APplus-Anwendungspfad kann nicht aus der URL abgeleitet werden: ${endpoint.origin}${endpoint.pathname}`);
+		}
+		const appPath = endpoint.pathname.slice(0, flexmobilityIndex).replace(/\/+$/, '');
+		endpoint.pathname = `${appPath}/${appRelativePath.replace(/^\/+/, '')}`;
+		endpoint.search = '';
+		endpoint.hash = '';
+		return endpoint.toString();
+	}
+
+	async function showQuickviewVersionOverview(context: DashboardContext): Promise<void> {
+		try {
+			const config = await loadRuntimeConfig(context, false);
+			if (!config || config.localConfig.contextType !== 'quickview') {
+				throw new Error('Die Versionsuebersicht ist nur fuer konfigurierte Quickview-Projekte verfuegbar.');
+			}
+			const index = await readIndex(config);
+			if (!index) {
+				throw new Error('Indexdatei nicht gefunden. Bitte zuerst "Reload From ERP" ausfuehren.');
+			}
+
+			const destinations = await loadTransferDestinations(config);
+			const indexedEntries = getQuickviewVersionEntries(index);
+			const [gitState, currentRows, remoteSystems] = await Promise.all([
+				getQuickviewGitState(config, index),
+				fetchWorkspaceRows(config, index),
+				Promise.all(destinations.map(async (destination) => {
+					try {
+						const targetConfig = {
+							...config,
+							dbFetchJsonUrl: deriveTargetDbFetchJsonUrl(destination.targetUrl),
+							remoteVersionSnapshot: undefined,
+							resolvedQuickviewVersions: undefined
+						};
+						const rows = await fetchWorkspaceRows(targetConfig, index);
+						return {
+							label: destination.label,
+							versions: rows.map((row) => ({ guid: row.guid, name: row.name, type: row.type, version: row.version })),
+							error: undefined
+						};
+					} catch (error) {
+						return { label: destination.label, versions: [], error: formatError(error) };
+					}
+				}))
+			]);
+			const localEntries = indexedEntries.map((entry) => ({
+				...entry,
+				version: currentRows.find((row) => row.guid === entry.guid && row.type === entry.type)?.version ?? 'nicht gefunden'
+			}));
+
+			const panel = vscode.window.createWebviewPanel(
+				'erpDashboardSync.quickviewVersions',
+				`Quickview Versions: ${getWorkspaceLabel(config.localConfig)}`,
+				vscode.ViewColumn.One,
+				{ enableScripts: false }
+			);
+			panel.webview.html = buildQuickviewVersionOverviewHtml(
+				getWorkspaceLabel(config.localConfig),
+				localEntries,
+				remoteSystems,
+				gitState
+			);
+		} catch (error) {
+			logOutput(`[VersionOverview] Fehlgeschlagen: ${formatError(error)}`);
+			vscode.window.showErrorMessage(`ERP Dashboard Sync: Versionsuebersicht fehlgeschlagen. ${formatError(error)}`);
+		}
+	}
+
+	function getQuickviewVersionEntries(index: FileIndex): Array<{ guid: string; name: string; type: RecordType; version: string }> {
+		const unique = new Map<string, { guid: string; name: string; type: RecordType; version: string }>();
+		for (const entry of index.entries) {
+			if (entry.contextType !== 'quickview' || entry.type === 'DASHBOARDQUERY') {
+				continue;
+			}
+			const versionField = entry.versionField ?? getVersionFieldForRecordType(entry.type);
+			if (!versionField) {
+				continue;
+			}
+			unique.set(`${entry.guid}:${versionField}`, {
+				guid: entry.guid,
+				name: entry.recordName,
+				type: entry.type,
+				version: entry.version
+			});
+		}
+		return [...unique.values()];
+	}
+
+	async function getQuickviewGitState(
+		config: RuntimeConfig,
+		index: FileIndex
+	): Promise<{ branch: string; commit: string; date: string; dirty: boolean } | undefined> {
+		const paths = [...new Set(index.entries.map((entry) => entry.relativePath))];
+		try {
+			const [headResult, statusResult] = await Promise.all([
+				execFileAsync('git', ['log', '-1', '--format=%h%x09%cI', '--', ...paths], {
+					cwd: config.contextRoot.fsPath,
+					encoding: 'utf8'
+				}),
+				execFileAsync('git', ['status', '--porcelain', '--', ...paths], {
+					cwd: config.contextRoot.fsPath,
+					encoding: 'utf8'
+				})
+			]);
+			const [commit = '', date = ''] = headResult.stdout.trim().split('\t');
+			const branchResult = await execFileAsync('git', ['branch', '--show-current'], {
+				cwd: config.contextRoot.fsPath,
+				encoding: 'utf8'
+			});
+			return {
+				branch: branchResult.stdout.trim() || '(detached)',
+				commit,
+				date,
+				dirty: statusResult.stdout.trim().length > 0
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	function deriveTargetDbFetchJsonUrl(targetUrl: string): string {
+		const base = new URL(targetUrl);
+		const prefix = base.pathname.replace(/\/+$/, '');
+		base.pathname = `${prefix}/flexmobility/customutils.asmx/dbFetchJSON`.replace(/\/{2,}/g, '/');
+		base.search = '';
+		base.hash = '';
+		return base.toString();
+	}
+
+	function buildQuickviewVersionOverviewHtml(
+		title: string,
+		localEntries: Array<{ guid: string; name: string; type: RecordType; version: string }>,
+		remoteSystems: Array<{
+			label: string;
+			versions: Array<{ guid: string; name: string; type: RecordType; version: string }>;
+			error?: string;
+		}>,
+		gitState: { branch: string; commit: string; date: string; dirty: boolean } | undefined
+	): string {
+		const escapeHtml = (value: string): string => value
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;')
+			.replace(/'/g, '&#39;');
+		const systems = [
+			{ label: 'Dieses System', versions: localEntries, error: undefined },
+			...remoteSystems
+		];
+		const rows = localEntries.map((entry) => {
+			const systemCells = systems.map((system) => {
+				if (system.error) {
+					return `<td class="error">${escapeHtml(system.error)}</td>`;
+				}
+				const remote = system.versions.find((candidate) => candidate.guid === entry.guid && candidate.type === entry.type);
+				const version = remote?.version || 'nicht gefunden';
+				const isAhead = system.label !== 'Dieses System' && /^\d+$/.test(version) && /^\d+$/.test(entry.version)
+					&& BigInt(version) > BigInt(entry.version);
+				return `<td><span class="node ${isAhead ? 'ahead' : ''}"></span>${escapeHtml(version)}${isAhead ? '<small> neuer</small>' : ''}</td>`;
+			}).join('');
+			return `<tr><th>${escapeHtml(entry.name)}<small>${escapeHtml(entry.type)}</small></th>${systemCells}</tr>`;
+		}).join('');
+		const git = gitState
+			? `${escapeHtml(gitState.branch)} @ ${escapeHtml(gitState.commit || 'kein Commit')} · ${escapeHtml(gitState.date || '')}${gitState.dirty ? ' · lokale Aenderungen' : ''}`
+			: 'Kein Git-Commit fuer die Quickview-Dateien gefunden.';
+		return `<!DOCTYPE html>
+	<html lang="de"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<style>
+	body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:20px}
+	h1{font-size:1.35rem}.git{border:1px solid var(--vscode-panel-border);padding:12px;border-radius:6px;margin:16px 0 24px}
+	table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--vscode-panel-border)}
+	th{font-weight:500}th small{display:block;color:var(--vscode-descriptionForeground);margin-top:4px}
+	td{white-space:nowrap}.node{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--vscode-charts-blue);margin-right:8px}
+	.ahead .node{background:var(--vscode-charts-orange)}small{color:var(--vscode-descriptionForeground)}.error{color:var(--vscode-errorForeground);white-space:normal}
+	</style></head>
+	<body><h1>Quickview-Versionen: ${escapeHtml(title)}</h1>
+	<div class="git"><strong>Git-Stand der Quickview-Dateien</strong><br>${git}</div>
+	<table><thead><tr><th>Datensatz</th>${systems.map((system) => `<th>${escapeHtml(system.label)}</th>`).join('')}</tr></thead>
+	<tbody>${rows || `<tr><td colspan="${systems.length + 1}">Keine Quickview-Versionen im Index gefunden.</td></tr>`}</tbody></table>
+	<p><small>Remote-Versionen stammen aus den jeweiligen APplus-Systemen; Git zeigt den letzten Commit der indizierten Dateien.</small></p>
+	</body></html>`;
+	}
 
 async function readJsonFile<T>(uri: vscode.Uri): Promise<T | undefined> {
 	try {
