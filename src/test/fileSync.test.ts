@@ -99,6 +99,7 @@ function createHarness(options: {
 	const informationAnswers: (string | undefined)[] = [];
 	const information: string[] = [];
 	const fetchUrls: string[] = [];
+	const webviews: string[] = [];
 	let confirmation: string | undefined;
 	let selectedFolder: TestUri | undefined;
 	const settings: Record<string, unknown> = {
@@ -107,6 +108,7 @@ function createHarness(options: {
 		xmlUpdateOfflineSoapUrl: 'http://localhost/utils.asmx/xmlUpdateOffline'
 	};
 	let post: (body: string) => Promise<void> = async () => {};
+	let responseBody: string | undefined;
 	let fetchRows = async (_sql: string, rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> => rows;
 	let failingWrite: string | undefined;
 	const write = (uri: TestUri, text: string) => files.set(uri.fsPath, new TextEncoder().encode(text));
@@ -168,7 +170,9 @@ function createHarness(options: {
 	};
 	const vscode = {
 		Uri: TestUri, Disposable, RelativePattern: TestRelativePattern, FileSystemError: TestFileSystemError,
-		FileType: { File: 1 }, ConfigurationTarget: {}, ProgressLocation: {},
+		ProgressLocation: { Notification: 15 },
+		ViewColumn: { One: 1 },
+		FileType: { File: 1 }, ConfigurationTarget: {},
 		workspace: {
 			get workspaceFolders() {
 				return folders.map((uri, index) => ({ uri, name: path.basename(uri.fsPath), index }));
@@ -214,6 +218,11 @@ function createHarness(options: {
 		},
 		window: {
 			createOutputChannel: () => ({ appendLine: (line: string) => logs.push(line), dispose() {} }),
+			createWebviewPanel: () => ({
+				webview: {
+					set html(value: string) { webviews.push(value); }
+				}
+			}),
 			showErrorMessage: (message: string) => errors.push(message),
 			showWarningMessage: async (message: string, ...args: unknown[]) => {
 				if (args.length === 0) { errors.push(message); }
@@ -264,7 +273,7 @@ function createHarness(options: {
 			const xmlContent = JSON.stringify(rows).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 			return {
 				ok: true,
-				text: async () => request.method === 'POST' ? '{}' : `<string>${xmlContent}</string>`
+				text: async () => request.method === 'POST' ? responseBody ?? '{}' : `<string>${xmlContent}</string>`
 			};
 		}
 	}, { filename });
@@ -277,12 +286,13 @@ function createHarness(options: {
 
 	return {
 		...first, parent, second, contexts, folders, folderSettings, secrets, secretReads,
-		save, change, create, logs, errors, requests, settings, write, json, files, addContext,
+		save, change, create, logs, errors, requests, settings, write, json, files, addContext, webviews,
 		inputs, inputPrompts, informationAnswers, information, fetchUrls,
 		pick: (choose: (items: TestPickItem[]) => TestPickItem | undefined) => picks.push(choose),
 		chooseFolder: (uri: TestUri) => { selectedFolder = uri; },
 		confirm: (answer: string) => { confirmation = answer; },
 		setPost: (action: typeof post) => { post = action; },
+		setResponseBody: (body: string) => { responseBody = body; },
 		setRows: (action: typeof fetchRows) => { fetchRows = action; },
 		failWrite: (uri: TestUri) => { failingWrite = uri.fsPath; },
 		run: async (name: string) => {
@@ -311,6 +321,125 @@ suite('File synchronization events', () => {
 	let h: ReturnType<typeof createHarness>;
 	setup(() => { h = createHarness(); });
 	teardown(() => { h.dispose(); });
+
+	test('transfers the configured Quickview to the selected destination using the current-record option', async () => {
+		h.settings.dbFetchJsonUrl = 'https://source.example/APplusdeploy/flexmobility/customutils.asmx/dbFetchJSON';
+		h.settings.transferDestinationSource = 'settings';
+		h.settings.transferDestinations = [{ label: 'Test', targetUrl: 'test.example/applus' }];
+		h.pick((items) => items[0]);
+		h.confirm('Transfer starten');
+		await h.run('transferQuickview');
+		assert.strictEqual(h.fetchUrls.length, 1, h.errors.join('\n'));
+		const transferUrl = new URL(h.fetchUrls[0] ?? '');
+		assert.ok(transferUrl.pathname.endsWith('/APplusdeploy/Quickviews/DashboardTransfer.aspx'));
+		assert.strictEqual(transferUrl.searchParams.get('_type'), 'transfer');
+		assert.strictEqual(transferUrl.searchParams.get('_table'), 'QVDASHBOARD');
+		assert.strictEqual(transferUrl.searchParams.get('_o'), '1');
+		assert.strictEqual(transferUrl.searchParams.get('QVDASHBOARD'), 'test');
+		assert.strictEqual(transferUrl.searchParams.get('id'), null);
+		assert.strictEqual(transferUrl.searchParams.get('_targeturl'), 'test.example/applus/');
+		assert.deepStrictEqual(h.errors, []);
+	});
+
+	test('loads authorized transfer targets through dbFetch2 without requesting QV_PASSWORD', async () => {
+		h.settings.dbFetchJsonUrl = 'https://source.example/APplusdeploy/flexmobility/customutils.asmx/dbFetchJSON';
+		h.setResponseBody(
+			'<soap:Envelope><soap:Body><dbFetch2Response><dbFetch2Result><NewDataSet><TABELLEN><DES>systec-vs79.systec-lab.local/APplusTest:Test,systec-vs75.systec-lab.local/APplusProd:Produktiv</DES></TABELLEN></NewDataSet></dbFetch2Result></dbFetch2Response></soap:Body></soap:Envelope>'
+		);
+		h.pick((items) => items.find((item) => item.label === 'Produktiv'));
+		h.confirm('Transfer starten');
+		await h.run('transferQuickview');
+		assert.ok(h.requests[0]?.includes('<aTable>TABELLEN</aTable>'));
+		assert.ok(h.requests[0]?.includes("<cols>DES = ##Sysconf(&apos;QUICKVIEWS&apos;,&apos;QV_TRANSFERDESTINATIONS&apos;)</cols>"));
+		assert.ok(h.requests[0]?.includes("<where>TABELLE = &apos;QVQUERY&apos;</where>"));
+		assert.ok(!h.requests[0]?.includes('QV_PASSWORD'));
+		assert.ok(h.fetchUrls.some((url) => url.endsWith('/APplusdeploy/WebObjects/NavBar.asmx')));
+		const transferUrl = h.fetchUrls.map((url) => new URL(url))
+			.find((url) => url.pathname.endsWith('/APplusdeploy/Quickviews/DashboardTransfer.aspx'));
+		assert.ok(transferUrl);
+		assert.strictEqual(transferUrl.searchParams.get('_targeturl'), 'systec-vs75.systec-lab.local/APplusProd/');
+		assert.deepStrictEqual(h.errors, []);
+	});
+
+	test('shows a graphical version comparison for local and configured remote systems', async () => {
+		h.settings.transferDestinationSource = 'settings';
+		h.settings.transferDestinations = [{ label: 'Test', targetUrl: 'test.example/applus' }];
+		await h.run('showQuickviewVersions');
+		assert.strictEqual(h.webviews.length, 1);
+		assert.ok(h.webviews[0]?.includes('Dieses System'));
+		assert.ok(h.webviews[0]?.includes('Test'));
+		assert.ok(h.webviews[0]?.includes('20261117'));
+		assert.ok(h.webviews[0]?.includes('Git-Stand der Quickview-Dateien'));
+		assert.deepStrictEqual(h.errors, []);
+	});
+
+	test('pushes every indexed local file with the batch command', async () => {
+		h.write(h.js, 'batch javascript');
+		h.write(h.css, 'batch css');
+		h.confirm('Alle Dateien zurueckschreiben');
+		await h.run('pushToErp');
+		await waitFor(() => h.requests.length === 2);
+		const updates = h.requests.map(readUpdate);
+		assert.strictEqual(updates.filter((update) => update.table === 'QVQUERY').length, 2);
+		assert.ok(updates.some((update) => update.fields.JSPAGESCRIPT === 'batch javascript'));
+		assert.ok(updates.some((update) => update.fields.CSSSTYLE === 'batch css'));
+		assert.strictEqual(h.index().entries.find((entry) => entry.field === 'JSPAGESCRIPT')?.contentHash,
+			hash('batch javascript'));
+		assert.strictEqual(h.index().entries.find((entry) => entry.field === 'CSSSTYLE')?.contentHash,
+			hash('batch css'));
+		assert.deepStrictEqual(h.errors, []);
+	});
+
+	test('blocks save when APplus has a newer Quickview version', async () => {
+		h.setRows(async (_sql, rows) => rows.map((row) => ({ ...row, version: '20261231' })));
+		h.write(h.js, 'conflicting local edit');
+		h.change.fire(h.js);
+		await waitFor(() => h.errors.length === 1);
+		assert.ok(h.errors[0].includes('hoeher'));
+		assert.ok(h.errors[0].includes('Reload From ERP'));
+		assert.strictEqual(h.requests.length, 0);
+	});
+
+	test('blocks a YYYYMMDD save before increasing a stale local date', async () => {
+		const index = h.index();
+		for (const entry of index.entries) {
+			entry.version = '20260101';
+		}
+		h.writeIndex(index);
+		h.setRows(async (_sql, rows) => rows.map((row) => ({ ...row, version: '20260115' })));
+		h.write(h.js, 'cannot overwrite newer ERP');
+		h.change.fire(h.js);
+		await waitFor(() => h.errors.length === 1);
+		assert.ok(h.errors[0].includes('20260115'));
+		assert.ok(h.errors[0].includes('20260101'));
+		assert.ok(h.errors[0].includes('Reload From ERP'));
+		assert.strictEqual(h.requests.length, 0);
+	});
+
+	test('reuses one resolved Major.Minor.Patch version for sibling files in batch push', async () => {
+		h.setRows(async (_sql, rows) => rows.map((row) => ({ ...row, version: '110001' })));
+		h.write(h.configUri, JSON.stringify({
+			contextType: 'quickview',
+			dashboardId: 'test',
+			quickviewVersioning: 'majorminorpatch',
+			quickviewVersionState: {
+				lastPromptDate: new Date().toISOString().slice(0, 10),
+				pendingBump: 'patchversion'
+			}
+		}));
+		const index = h.index();
+		for (const entry of index.entries) {
+			entry.version = '110001';
+		}
+		h.writeIndex(index);
+		h.write(h.js, 'batch js');
+		h.write(h.css, 'batch css');
+		h.confirm('Alle Dateien zurueckschreiben');
+		await h.run('pushToErp');
+		await waitFor(() => h.requests.length === 2);
+		const updates = h.requests.map(readUpdate);
+		assert.ok(updates.every((update) => update.fields.VERSION === '110002'));
+	});
 
 	test('uploads external changes and deduplicates save/change/create events regardless of language mode', async () => {
 		h.write(h.js, 'external edit');
@@ -386,6 +515,11 @@ suite('File synchronization events', () => {
 		test('uses the nearest context and never falls back to a parent index for an unindexed child file', async () => {
 			h = createHarness();
 			const child = h.addContext(TestUri.joinPath(h.root, 'nested'), 'child', 'child-guid');
+			h.setRows(async (sql, rows) => sql.includes("'child'")
+				? rows.map((row) => row.type === 'QUERY'
+					? { ...row, qvquery: 'child', guid: 'child-guid', version: '20261117' }
+					: { ...row, qvdashboard: 'child', guid: 'child-guid-dashboard', version: '20261117' })
+				: rows);
 			const parentIndex = h.index();
 			parentIndex.entries.push({
 				relativePath: path.relative(h.root.fsPath, child.js.fsPath).replace(/\\/g, '/'),
@@ -457,6 +591,7 @@ suite('File synchronization events', () => {
 			h.pick((items) => items.find((item) => item.label === 'Anderen Dashboard-Ordner waehlen...'));
 			h.pick((items) => items.find((item) => item.label === 'Quickview'));
 			h.inputs.push('new-dashboard');
+			h.pick((items) => items.find((item) => item.label === 'YYYYMMDD'));
 			h.chooseFolder(directory);
 			await h.run('initializeWorkspace');
 			const config = h.json(TestUri.joinPath(directory, '.erp-dashboard-sync.json'));
@@ -807,7 +942,10 @@ suite('Dashboard-query fields', () => {
 		assert.strictEqual(h.requests.length, 0);
 	});
 
-	async function prepareAssignment(dashboardVersion = '20261117') {
+	async function prepareAssignment(dashboardVersion = '20261117', versioning = 'yyyymmdd') {
+		const config = h.json(h.configUri) as Record<string, unknown>;
+		config.quickviewVersioning = versioning;
+		h.write(h.configUri, JSON.stringify(config));
 		h.setRows(async (_sql, rows) => rows.map((row) => row.type === 'QUERY'
 			? { ...row, DASHBOARDQUERY_GUID: 'assignment-guid', PARAMSTRING: 'p=1', JSCHARTSCRIPT: '', CHARTOPTIONS: '({})' }
 			: { ...row, version: dashboardVersion }));
@@ -818,32 +956,32 @@ suite('Dashboard-query fields', () => {
 	}
 
 	test('checks the parent version before upload and reuses its daily decision', async () => {
-		const { uri } = await prepareAssignment('17');
-		h.inputs.push('18');
+		const { uri } = await prepareAssignment('000017', 'majorminorpatch');
+		h.pick((items) => items.find((item) => item.label === 'Patch erhoehen'));
 		h.write(uri, 'first change');
 		h.change.fire(uri);
 		await waitFor(() => h.index().entries.find((entry) => entry.field === 'PARAMSTRING')?.contentHash === hash('first change'));
-		assert.strictEqual(h.inputPrompts.length, 1);
-		assert.ok(h.index().entries.filter((entry) => entry.table === 'QVDASHBOARD').every((entry) => entry.version === '18'));
+		assert.ok(h.index().entries.filter((entry) => entry.table === 'QVDASHBOARD').every((entry) => entry.version === '000018'));
 		h.write(uri, 'second change');
 		h.save.fire({ uri, languageId: 'plaintext' });
 		await waitFor(() => h.index().entries.find((entry) => entry.field === 'PARAMSTRING')?.contentHash === hash('second change'));
-		assert.strictEqual(h.inputPrompts.length, 1, 'No repeated version prompt on the same day');
+		assert.strictEqual(h.index().entries.filter((entry) => entry.table === 'QVDASHBOARD')
+			.every((entry) => entry.version === '000018'), true, 'No repeated version bump on the same day');
 		const parentUpdates = h.requests.map(readUpdate).filter((update) => update.table === 'QVDASHBOARD');
 		assert.strictEqual(parentUpdates.length, 2);
-		assert.ok(parentUpdates.every((update) => update.fields.ANP_VERSION === '18'));
+		assert.ok(parentUpdates.every((update) => update.fields.ANP_VERSION === '000018'));
 		assert.deepStrictEqual(h.errors, []);
 	});
 
 	test('cancelling the dashboard version prompt prevents both remote writes', async () => {
-		const { entry, uri } = await prepareAssignment('17');
-		h.inputs.push(undefined);
+		const { entry, uri } = await prepareAssignment('000017', 'majorminorpatch');
+		h.pick(() => undefined);
 		h.write(uri, 'cancelled change');
 		h.change.fire(uri);
 		await waitFor(() => h.logs.some((line) => line.includes('Decision=cancelled-by-user')));
 		assert.strictEqual(h.requests.length, 0);
 		assert.strictEqual(h.index().entries.find((candidate) => candidate.field === 'PARAMSTRING')?.contentHash, entry.contentHash);
-		assert.ok(h.index().entries.filter((candidate) => candidate.table === 'QVDASHBOARD').every((candidate) => candidate.version === '17'));
+		assert.ok(h.index().entries.filter((candidate) => candidate.table === 'QVDASHBOARD').every((candidate) => candidate.version === '000017'));
 		assert.deepStrictEqual(h.errors, []);
 	});
 

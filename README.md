@@ -147,6 +147,12 @@ Nach einer Aktualisierung die neue VSIX installieren und VS Code neu laden. Die 
   - Erkennt umbenannte Queries und Dashboards anhand ihrer GUID, benennt die verwalteten Dateien entsprechend um und entfernt die alten Dateipfade.
   - Bietet bei mehreren Kontexten eine Dashboard-Auswahl oder das Laden aller Dashboards an.
   - Dient dem manuellen Abgleich nach Änderungen direkt im ERP.
+- `ERP Dashboard Sync: Transfer Quickview To System`
+  - Transferiert das konfigurierte Quickview-Dashboard mit `_type=transfer`, `_table=QVDASHBOARD`, `_o=1` und der fachlichen Dashboard-Kennung als `QVDASHBOARD=<Dashboardname>`.
+  - Fragt zugelassene Zielsysteme über `NavBar.asmx`/`dbFetch2` ab oder verwendet die manuell konfigurierten Ziele.
+  - Verwendet dieselbe NTLM-/TLS-Konfiguration wie die übrigen ERP-Aufrufe und zeigt vor dem Transfer eine Bestätigung.
+- `ERP Dashboard Sync: Show Quickview Version Overview`
+  - Zeigt Versionsstände dieses APplus-Systems und der konfigurierten Transfer-Ziele sowie Git-Branch, letzten Commit der indizierten Dateien und lokale Änderungen.
 - `ERP Dashboard Sync: Set Credentials (Secret Storage)`
   - Speichert NTLM-Benutzername, Passwort und Domäne sicher im Secret Storage von VS Code.
   - Gilt wahlweise für den ausgewählten Dashboard-Ordner oder global für alle Arbeitsbereiche.
@@ -159,6 +165,10 @@ Nach einer Aktualisierung die neue VSIX installieren und VS Code neu laden. Die 
 
 - `erpDashboardSync.dbFetchJsonUrl`
 - `erpDashboardSync.xmlUpdateOfflineSoapUrl`
+- `erpDashboardSync.navBarSoapUrl` (leer = `/WebObjects/NavBar.asmx` relativ zur aktuellen APplus-Anwendung)
+- `erpDashboardSync.dashboardTransferUrl` (leer = `/Quickviews/DashboardTransfer.aspx` relativ zur aktuellen APplus-Anwendung)
+- `erpDashboardSync.transferDestinationSource` (`soap` oder `settings`, Standard `soap`)
+- `erpDashboardSync.transferDestinations` (Liste von `{ "label": "Test", "targetUrl": "test.example/applus/" }`, wenn Quelle `settings`)
 - `erpDashboardSync.verboseLogging`
 - Empfehlung: `xmlUpdateOfflineSoapUrl` als expliziten Methoden-Endpunkt setzen (`.../utils.asmx/xmlUpdateOffline`).
 - Kompatibilität: `.../utils.asmx` funktioniert weiterhin; die Erweiterung probiert intern beide Varianten.
@@ -170,6 +180,8 @@ Nach einer Aktualisierung die neue VSIX installieren und VS Code neu laden. Die 
 - `erpDashboardSync.configFileName`
 - `erpDashboardSync.indexFileName`
 - `erpDashboardSync.generatedRootDir`
+
+Die `dbFetch2`-Zielabfrage fordert ausschließlich `DES` mit der konfigurierten `QV_TRANSFERDESTINATIONS`-Sysconf-Konfiguration an. `QV_PASSWORD` wird weder abgefragt noch in Transfer-Konfigurationen gespeichert. Für entfernte Zielsysteme werden zur Versionsanzeige die vorhandenen ERP-Zugangsdaten wiederverwendet.
 
 ### Automatische Uploads
 
@@ -195,12 +207,15 @@ Nach einer Aktualisierung die neue VSIX installieren und VS Code neu laden. Die 
 
 - Gespeicherte Version wird aus `QVQUERY.VERSION` bzw. `QVDASHBOARD.ANP_VERSION` gelesen.
 - Beim Übertragen werden Inhalt und Versionsfeld zusammen aktualisiert.
-- Wenn der aktuelle Versionswert ein gültiges `YYYYMMDD` ist:
-  - Ohne Rückfrage wird automatisch das heutige Datum gesetzt.
-- Wenn der aktuelle Versionswert kein gültiges `YYYYMMDD` ist:
-  - Es wird höchstens einmal pro Tag nach einem neuen Versionsstand gefragt.
-  - Der Dialog zeigt den aktuellen Wert als Referenz.
-  - Weitere Übertragungen am selben Tag verwenden den bereits eingegebenen Wert.
+- Die Projektvariante kann über `.erp-dashboard-sync.json` mit `quickviewVersioning` oder per Befehl `ERP Dashboard Sync: Set Quickview Versioning` gewählt werden:
+  - `yyyymmdd` (Standard): das heutige Datum
+  - `majorminorpatch`: sechsstelliger Stand wie `112233`
+  - `yyyymmddpatch`: Datum plus zweistelligen Patch wie `2026113101`
+- Bei `yyyymmdd` wird der heutige Datumstand automatisch verwendet.
+- Bei `majorminorpatch` wird höchstens einmal pro Tag gewählt, ob Major, Minor oder Patch erhöht wird.
+- Bei `yyyymmddpatch` wird am neuen Datum der Patch auf `01` gesetzt und am selben Datum automatisch erhöht.
+- Vor dem Upload wird geprüft, ob AP+ bereits einen höheren Versionsstand enthält.
+  - Ist das der Fall, wird der Upload abgebrochen und auf **Reload From ERP** hingewiesen.
 
 ### Flow
 

@@ -20,6 +20,12 @@
       "type": "string",
       "description": "Optional human-readable label. For Flow, this is typically the TITLE fetched from the database."
     },
+    "quickviewVersioning": {
+      "type": "string",
+      "enum": ["yyyymmdd", "majorminorpatch", "yyyymmddpatch"],
+      "default": "yyyymmdd",
+      "description": "Quickview version format for this project: YYYYMMDD, six-digit major/minor/patch (for example 112233), or YYYYMMDD plus patch (for example 2026113101)."
+    },
     "quickviewVersionState": {
       "type": "object",
       "additionalProperties": false,
@@ -30,7 +36,16 @@
         },
         "pendingVersion": {
           "type": "string",
-          "description": "Quickview version value selected for saves on the same day when non-date version logic is used."
+          "description": "Quickview version resolved for saves on the same day."
+        },
+        "pendingBump": {
+          "type": "string",
+          "enum": ["majorversion", "minorversion", "patchversion"],
+          "description": "Quickview major/minor/patch decision reused for saves on the same day."
+        },
+        "baseVersion": {
+          "type": "string",
+          "description": "Quickview version before the daily bump was applied."
         }
       }
     },
