@@ -344,9 +344,9 @@ suite('File synchronization events', () => {
 	test('loads authorized transfer targets through dbFetch2 without requesting QV_PASSWORD', async () => {
 		h.settings.dbFetchJsonUrl = 'https://source.example/APplusdeploy/flexmobility/customutils.asmx/dbFetchJSON';
 		h.setResponseBody(
-			'<soap:Envelope><soap:Body><dbFetch2Response><dbFetch2Result><NewDataSet><TABELLEN><DES>https://test.example/applus/</DES></TABELLEN></NewDataSet></dbFetch2Result></dbFetch2Response></soap:Body></soap:Envelope>'
+			'<soap:Envelope><soap:Body><dbFetch2Response><dbFetch2Result><NewDataSet><TABELLEN><DES>systec-vs79.systec-lab.local/APplusTest:Test,systec-vs75.systec-lab.local/APplusProd:Produktiv</DES></TABELLEN></NewDataSet></dbFetch2Result></dbFetch2Response></soap:Body></soap:Envelope>'
 		);
-		h.pick((items) => items[0]);
+		h.pick((items) => items.find((item) => item.label === 'Produktiv'));
 		h.confirm('Transfer starten');
 		await h.run('transferQuickview');
 		assert.ok(h.requests[0]?.includes('<aTable>TABELLEN</aTable>'));
@@ -354,7 +354,10 @@ suite('File synchronization events', () => {
 		assert.ok(h.requests[0]?.includes("<where>TABELLE = &apos;QVQUERY&apos;</where>"));
 		assert.ok(!h.requests[0]?.includes('QV_PASSWORD'));
 		assert.ok(h.fetchUrls.some((url) => url.endsWith('/APplusdeploy/WebObjects/NavBar.asmx')));
-		assert.ok(h.fetchUrls.some((url) => new URL(url).pathname.endsWith('/APplusdeploy/Quickviews/DashboardTransfer.aspx')));
+		const transferUrl = h.fetchUrls.map((url) => new URL(url))
+			.find((url) => url.pathname.endsWith('/APplusdeploy/Quickviews/DashboardTransfer.aspx'));
+		assert.ok(transferUrl);
+		assert.strictEqual(transferUrl.searchParams.get('_targeturl'), 'systec-vs75.systec-lab.local/APplusProd/');
 		assert.deepStrictEqual(h.errors, []);
 	});
 

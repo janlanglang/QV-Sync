@@ -3210,14 +3210,14 @@ async function pushContextToErp(context: DashboardContext): Promise<void> {
 					}
 				}
 				if (/(?:url|server|target|destination|host|des)/i.test(keyHint)) {
-					for (const candidate of extractTargetUrls(trimmed)) {
-						const targetUrl = normalizeTransferTargetUrl(candidate);
+					for (const candidate of extractTransferTargetValues(trimmed)) {
+						const targetUrl = normalizeTransferTargetUrl(candidate.targetUrl);
 						if (targetUrl && !seen.has(targetUrl)) {
 							seen.add(targetUrl);
 							destinations.push({
-								label: inheritedLabel && !extractTargetUrls(inheritedLabel).length
+								label: candidate.label || (inheritedLabel && !extractTargetUrls(inheritedLabel).length
 									? inheritedLabel
-									: new URL(targetUrl).host,
+									: new URL(targetUrl).host),
 								targetUrl
 							});
 						}
@@ -3239,14 +3239,14 @@ async function pushContextToErp(context: DashboardContext): Promise<void> {
 			const labelValue = typeof label === 'string' ? label.trim() : inheritedLabel;
 			for (const [key, nested] of entries) {
 				if (typeof nested === 'string' && /(?:url|server|target|destination|host|des)/i.test(key)) {
-					for (const candidate of extractTargetUrls(nested)) {
-						const targetUrl = normalizeTransferTargetUrl(candidate);
+					for (const candidate of extractTransferTargetValues(nested)) {
+						const targetUrl = normalizeTransferTargetUrl(candidate.targetUrl);
 						if (!targetUrl || seen.has(targetUrl)) {
 							continue;
 						}
 						seen.add(targetUrl);
 						destinations.push({
-							label: labelValue && !extractTargetUrls(labelValue).length ? labelValue : new URL(targetUrl).host,
+							label: candidate.label || (labelValue && !extractTargetUrls(labelValue).length ? labelValue : new URL(targetUrl).host),
 							targetUrl
 						});
 					}
@@ -3262,6 +3262,31 @@ async function pushContextToErp(context: DashboardContext): Promise<void> {
 	function extractTargetUrls(value: string): string[] {
 		const matches = value.match(/(?:https?:\/\/)?[a-z0-9._-]+(?::\d+)?(?:\/[a-z0-9._~!$&'()*+,;=:@%-]*)*/gi) ?? [];
 		return matches.filter((candidate) => /[./:]/.test(candidate) && !/^(?:xml|soap|dbFetch2|TABELLEN)$/i.test(candidate));
+	}
+
+	function extractTransferTargetValues(value: string): Array<{ targetUrl: string; label?: string }> {
+		const targets: Array<{ targetUrl: string; label?: string }> = [];
+		for (const valuePart of value.split(',')) {
+			const part = valuePart.trim();
+			if (!part) {
+				continue;
+			}
+			const lastSlash = part.lastIndexOf('/');
+			const labelSeparator = part.lastIndexOf(':');
+			let target = part;
+			let label: string | undefined;
+			if (labelSeparator > lastSlash && labelSeparator < part.length - 1) {
+				const possibleLabel = part.slice(labelSeparator + 1).trim();
+				if (/^[a-z0-9 _.-]+$/i.test(possibleLabel)) {
+					target = part.slice(0, labelSeparator);
+					label = possibleLabel;
+				}
+			}
+			for (const candidate of extractTargetUrls(target)) {
+				targets.push({ targetUrl: candidate, label });
+			}
+		}
+		return targets;
 	}
 
 	function normalizeTransferDestinations(value: TransferDestination[] | undefined): TransferDestination[] {
